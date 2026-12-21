@@ -56,14 +56,18 @@ def _scrub_secret(text: str, secret: str) -> str:
 
 
 def clean_json_schema(schema: Any) -> Any:
-    """Remove redundant JSON Schema metadata (like `title`) for compact Gemini declarations."""
+    """Remove redundant JSON Schema metadata (`title`) without deleting a parameter named `title`."""
     if isinstance(schema, list):
         return [clean_json_schema(item) for item in schema]
     if not isinstance(schema, dict):
         return schema
     cleaned: dict[str, Any] = {}
     for key, value in schema.items():
-        if key == "title":
+        if key == "title" and isinstance(value, str):
+            continue
+        if key == "properties" and isinstance(value, dict):
+            # Preserve every parameter name verbatim (e.g., open_incident's `title` parameter).
+            cleaned[key] = {prop_name: clean_json_schema(prop_schema) for prop_name, prop_schema in value.items()}
             continue
         cleaned[key] = clean_json_schema(value)
     return cleaned

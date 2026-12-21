@@ -156,10 +156,11 @@ def test_dynamic_schema_conversion():
             "type": "object",
             "title": "query_metricsArguments",
             "properties": {
+                "title": {"type": "string", "title": "Title"},
                 "service": {"type": "string", "title": "Service"},
                 "query": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None, "title": "Query"},
             },
-            "required": ["service"],
+            "required": ["title", "service"],
         },
         read_only=True,
     )
@@ -170,7 +171,9 @@ def test_dynamic_schema_conversion():
     assert d.description == "Query service metrics"
     assert "title" not in d.parameters_json_schema
     assert "title" not in d.parameters_json_schema["properties"]["service"]
-    assert d.parameters_json_schema["required"] == ["service"]
+    assert "title" in d.parameters_json_schema["properties"]
+    assert "title" not in d.parameters_json_schema["properties"]["title"]
+    assert d.parameters_json_schema["required"] == ["title", "service"]
 
 
 def test_function_call_arg_and_gemini_response_parsing():
