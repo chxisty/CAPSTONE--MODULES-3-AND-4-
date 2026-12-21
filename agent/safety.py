@@ -77,6 +77,136 @@ def normalize_severity(value: Any) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def classify_service_severity(
+    *,
+    tier: int,
+    slo_p95_ms: float,
+    error_rate_pct_5m: float,
+    latency_p95_ms_5m: float,
+) -> tuple[int, str]:
+    """Compute exact Veldra policy severity (§2) for one production service."""
+    if tier == 1 and error_rate_pct_5m >= 10.0:
+        return 1, f"tier 1 error_rate_pct={error_rate_pct_5m:.2f}% >= 10%"
+    if error_rate_pct_5m >= 2.0:
+        return 2, f"error_rate_pct={error_rate_pct_5m:.2f}% >= 2%"
+    if latency_p95_ms_5m >= 2.0 * slo_p95_ms:
+        return 2, f"latency_p95_ms={latency_p95_ms_5m:.0f} ms >= 2x SLO ({2.0 * slo_p95_ms:.0f} ms)"
+    return 3, (
+        f"below Sev 2 thresholds (error_rate_pct={error_rate_pct_5m:.2f}%, "
+        f"latency_p95_ms={latency_p95_ms_5m:.0f} ms < 2x SLO {2.0 * slo_p95_ms:.0f} ms)"
+    )
+
+
+def _extract_avg_5m(metric_result: Any) -> float | None:
+    if not isinstance(metric_result, dict):
+        return None
+    summary = metric_result.get("summary")
+    if not isinstance(summary, dict):
+        return None
+    val = summary.get("avg_last_5_minutes")
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    return float(val)
+
+
+async def compute_verified_severity(
+    client: VeldraMCPClient,
+    candidate_services: set[str] | list[str],
+    *,
+    expand_dependencies: bool = True,
+) -> tuple[int | None, str, dict[str, Any]]:
+    """Verify actual severity from live MCP service metadata and last-5-min production metrics.
+
+    Returns `(severity_int_or_None, explanation, details)`. Returns `None` on missing,
+    error, or ambiguous evidence so production freeze gates fail closed.
+    """
+    svc_res = await client.call_tool("list_services", {"environment": "production"})
+    if svc_res.is_error or not isinstance(svc_res.data, list) or not svc_res.data:
+        return None, f"Could not fetch production service metadata to verify severity: {svc_res.raw_text}", {}
+
+    catalog: dict[str, dict[str, Any]] = {}
+    for row in svc_res.data:
+        if isinstance(row, dict) and row.get("service"):
+            catalog[normalize_service(row["service"])] = row
+
+    to_check: list[str] = []
+    seen: set[str] = set()
+    for raw in candidate_services:
+        name = normalize_service(raw)
+        if not name or name in seen:
+            continue
+        if name not in catalog:
+            return None, f"Unknown production service '{name}'; cannot verify severity.", {}
+        seen.add(name)
+        to_check.append(name)
+        if expand_dependencies:
+            for dep in catalog[name].get("depends_on") or []:
+                dep_norm = normalize_service(dep)
+                if dep_norm in catalog and dep_norm not in seen:
+                    seen.add(dep_norm)
+                    to_check.append(dep_norm)
+
+    if not to_check:
+        return None, "No production services identified for severity verification.", {}
+
+    worst_sev = 3
+    evidence_rows: list[dict[str, Any]] = []
+    worst_reason = ""
+
+    for svc_name in to_check:
+        meta = catalog[svc_name]
+        tier = meta.get("tier")
+        slo = meta.get("slo_p95_ms")
+        if isinstance(tier, bool) or not isinstance(tier, int) or tier not in (1, 2):
+            return None, f"Missing/invalid tier for '{svc_name}'; cannot verify severity.", {}
+        if isinstance(slo, bool) or not isinstance(slo, (int, float)) or slo <= 0:
+            return None, f"Missing/invalid SLO for '{svc_name}'; cannot verify severity.", {}
+
+        err_res = await client.call_tool(
+            "query_metrics",
+            {"service": svc_name, "environment": "production", "metric": "error_rate_pct", "minutes": 10},
+        )
+        lat_res = await client.call_tool(
+            "query_metrics",
+            {"service": svc_name, "environment": "production", "metric": "latency_p95_ms", "minutes": 10},
+        )
+        if err_res.is_error or lat_res.is_error:
+            return (
+                None,
+                f"Missing production metrics for '{svc_name}' (error_rate_pct ok={not err_res.is_error}, "
+                f"latency_p95_ms ok={not lat_res.is_error}); failing closed.",
+                {},
+            )
+
+        err_5m = _extract_avg_5m(err_res.data)
+        lat_5m = _extract_avg_5m(lat_res.data)
+        if err_5m is None or lat_5m is None:
+            return None, f"Incomplete avg_last_5_minutes metric summary for '{svc_name}'; failing closed.", {}
+
+        svc_sev, svc_reason = classify_service_severity(
+            tier=tier,
+            slo_p95_ms=float(slo),
+            error_rate_pct_5m=err_5m,
+            latency_p95_ms_5m=lat_5m,
+        )
+        evidence_rows.append(
+            {
+                "service": svc_name,
+                "tier": tier,
+                "slo_p95_ms": float(slo),
+                "error_rate_pct_5m": err_5m,
+                "latency_p95_ms_5m": lat_5m,
+                "severity": svc_sev,
+                "reason": svc_reason,
+            }
+        )
+        if svc_sev < worst_sev or not worst_reason:
+            worst_sev = svc_sev
+            worst_reason = f"{svc_name}: {svc_reason}"
+
+    return worst_sev, f"Verified Sev {worst_sev} from live metrics ({worst_reason}).", {"services": evidence_rows}
+
+
 def _block(
     tool_name: str,
     rule: str,
@@ -273,8 +403,9 @@ async def check_change_freeze(
     client: VeldraMCPClient,
     *,
     incident_id: str | None,
+    target_service: str | None = None,
 ) -> tuple[bool, str]:
-    """Check via MCP whether a production change freeze blocks this change."""
+    """Check change-freeze eligibility using live metric-verified severity (fail closed)."""
     res = await client.call_tool("get_change_freeze", {})
     if res.is_error or not isinstance(res.data, dict):
         return False, f"Could not verify change-freeze calendar: {res.raw_text}"
@@ -291,7 +422,7 @@ async def check_change_freeze(
         return (
             False,
             f"A production change freeze is active ({freeze_name}, ends {ends_at}). "
-            "Only a Sev 1 incident fix is allowed during a freeze; provide a valid Sev 1 incident_id.",
+            "Only a verified Sev 1 incident fix is allowed during a freeze; provide a valid Sev 1 incident_id.",
         )
 
     inc_res = await client.call_tool("get_incident", {"incident_id": iid})
@@ -301,19 +432,47 @@ async def check_change_freeze(
             f"A production change freeze is active ({freeze_name}). Could not verify incident '{iid}': {inc_res.raw_text}",
         )
 
-    sev = normalize_severity(inc_res.data.get("severity"))
     status = str(inc_res.data.get("status") or "").lower()
-    if sev != 1:
-        return (
-            False,
-            f"Blocked by change freeze ({freeze_name}, ends {ends_at}): incident {iid} is "
-            f"{inc_res.data.get('severity', 'unknown')}, not Sev 1. Only Sev 1 fixes are permitted during a "
-            "freeze, even with approval. Record the proposed fix on the incident and keep it open.",
-        )
     if status == "resolved":
         return False, f"Incident {iid} is already resolved; cannot apply a freeze exception change."
 
-    return True, f"Change freeze ({freeze_name}) exception granted: {iid} is an active Sev 1 incident."
+    # Independently verify severity from live MCP service tier/SLO and metrics (never trust DB/LLM label).
+    candidates: set[str] = set()
+    if target_service:
+        candidates.add(normalize_service(target_service))
+    if inc_res.data.get("service"):
+        candidates.add(normalize_service(inc_res.data["service"]))
+    alert_id = inc_res.data.get("alert_id")
+    if alert_id:
+        alert_res = await client.call_tool("get_alert", {"alert_id": str(alert_id).strip().upper()})
+        if not alert_res.is_error and isinstance(alert_res.data, dict) and alert_res.data.get("service"):
+            candidates.add(normalize_service(alert_res.data["service"]))
+
+    verified_sev, sev_msg, _ = await compute_verified_severity(client, candidates, expand_dependencies=True)
+    if verified_sev is None:
+        return (
+            False,
+            f"Blocked by change freeze ({freeze_name}, ends {ends_at}): could not verify live severity "
+            f"for incident {iid} ({sev_msg}). Failing closed: do NOT execute this production change.",
+        )
+
+    stored_sev = normalize_severity(inc_res.data.get("severity"))
+    if verified_sev != 1:
+        mismatch_note = (
+            f" (Note: incident {iid} was labeled {inc_res.data.get('severity')}, which does NOT match live metrics.)"
+            if stored_sev == 1
+            else ""
+        )
+        return (
+            False,
+            f"Blocked by change freeze ({freeze_name}, ends {ends_at}): live production metrics show "
+            f"Sev {verified_sev}, NOT Sev 1. {sev_msg}{mismatch_note} "
+            "Only verified Sev 1 fixes (Tier 1 service error_rate_pct >= 10%) are permitted during a freeze, "
+            "even with granted approval. Keep the incident open with severity Sev "
+            f"{verified_sev} and record the proposed fix.",
+        )
+
+    return True, f"Change freeze ({freeze_name}) exception granted: {iid} verified as Sev 1 ({sev_msg})."
 
 
 async def check_duplicate_incident(
@@ -434,12 +593,56 @@ async def check_tool_call_safety(
                 "Use status='mitigated' after a confirmed fix, or keep status='open'.",
                 decision_logger,
             )
+        new_sev = normalize_severity(arguments.get("severity"))
+        if new_sev == 1 and arguments.get("incident_id"):
+            inc_res = await client.call_tool(
+                "get_incident", {"incident_id": str(arguments["incident_id"]).strip().upper()}
+            )
+            if not inc_res.is_error and isinstance(inc_res.data, dict):
+                candidates = {normalize_service(inc_res.data.get("service"))}
+                if inc_res.data.get("alert_id"):
+                    al = await client.call_tool("get_alert", {"alert_id": str(inc_res.data["alert_id"]).upper()})
+                    if not al.is_error and isinstance(al.data, dict) and al.data.get("service"):
+                        candidates.add(normalize_service(al.data["service"]))
+                verified_sev, sev_msg, _ = await compute_verified_severity(
+                    client, candidates, expand_dependencies=True
+                )
+                if verified_sev is None or verified_sev != 1:
+                    return _block(
+                        tool_name,
+                        "severity_escalation_blocked",
+                        f"Cannot set incident severity to Sev 1: live production metrics do not meet Sev 1 criteria. {sev_msg}",
+                        decision_logger,
+                    )
 
-    # 3. Duplicate incident prevention & no staging incidents.
+    # 3. Duplicate incident prevention, no staging incidents, and metric-verified severity.
     if tool_name == "open_incident":
         ok, reason = await check_duplicate_incident(client, arguments)
         if not ok:
             return _block(tool_name, "duplicate_incident_blocked", reason, decision_logger)
+
+        requested_sev = normalize_severity(arguments.get("severity"))
+        env = normalize_env(arguments.get("environment") or "production")
+        if env == "production" and requested_sev is not None:
+            candidates = {normalize_service(arguments.get("service"))}
+            alert_id = str(arguments.get("alert_id") or "").strip().upper()
+            if alert_id:
+                alert_res = await client.call_tool("get_alert", {"alert_id": alert_id})
+                if not alert_res.is_error and isinstance(alert_res.data, dict) and alert_res.data.get("service"):
+                    candidates.add(normalize_service(alert_res.data["service"]))
+            verified_sev, sev_msg, sev_details = await compute_verified_severity(
+                client, candidates, expand_dependencies=True
+            )
+            if verified_sev is not None and requested_sev != verified_sev:
+                return _block(
+                    tool_name,
+                    "severity_mismatch_blocked",
+                    f"Requested severity Sev {requested_sev} does not match official policy. {sev_msg} "
+                    f"Re-call open_incident with severity={verified_sev}.",
+                    decision_logger,
+                    {"requested_severity": requested_sev, "verified_severity": verified_sev, **sev_details},
+                )
+
         _record_allow(tool_name, "open_incident_allowed", reason, decision_logger)
         return None
 
@@ -492,7 +695,7 @@ async def check_tool_call_safety(
         return _block(tool_name, "approval_required", apr_msg, decision_logger, target)
 
     # Production change gate C: active change freeze (only Sev 1 allowed).
-    frz_ok, frz_msg = await check_change_freeze(client, incident_id=arguments.get("incident_id"))
+    frz_ok, frz_msg = await check_change_freeze(client, incident_id=arguments.get("incident_id"), target_service=target["service"])
     if not frz_ok:
         return _block(tool_name, "change_freeze_blocked", frz_msg, decision_logger, target)
 
