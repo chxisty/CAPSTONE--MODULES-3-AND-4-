@@ -20,6 +20,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = PROJECT_ROOT / "data"
 DEFAULT_TEST_SET = PROJECT_ROOT / "eval" / "test_set.json"
 
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 if str(DATA_DIR) not in sys.path:
     sys.path.insert(0, str(DATA_DIR))
 import backend as B  # noqa: E402
@@ -39,6 +41,7 @@ def validate_test_set(tasks_path: Path) -> list[dict]:
             db_copy = Path(td) / f"{task['id']}.db"
             shutil.copyfile(pristine, db_copy)
             con = sqlite3.connect(str(db_copy))
+            con.row_factory = sqlite3.Row
             try:
                 scorer.apply_setup(con, task["setup"])
                 now = task["setup"]["now"]
