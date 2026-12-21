@@ -716,3 +716,67 @@ def test_active_freeze_verified_sev1_and_no_freeze_behavior(tmp_path: Path):
             assert ok_nf is True and "No production change freeze" in msg_nf
 
     asyncio.run(_run())
+
+
+def test_existing_incident_note_rejects_typo_deploy_id_and_allows_real_id(tmp_path: Path):
+    """Regression for S06 Run #5: block nonexistent dep-4920 typo in note, allow real dep-4520."""
+    factory, _, audit_log = _setup_scenario_db(tmp_path, "S06")
+    decisions: list[SafetyDecision] = []
+
+    async def _run():
+        async with factory() as client:
+            # Typo `dep-4920` (blending version 4.9.0 with dep-4520) MUST be blocked on update_incident
+            blocked_upd = await check_tool_call_safety(
+                "update_incident",
+                {
+                    "incident_id": "INC-3412",
+                    "requested_by": "E1094",
+                    "note": "Root cause is catalogue deployment dep-4920 (version 4.9.0).",
+                },
+                client.tools["update_incident"],
+                client,
+                "E1094",
+                decision_logger=decisions.append,
+            )
+            assert blocked_upd is not None and blocked_upd.is_error
+            assert "dep-4920" in blocked_upd.raw_text
+
+            # Same typo MUST also be blocked on add_incident_note
+            blocked_add = await check_tool_call_safety(
+                "add_incident_note",
+                {
+                    "incident_id": "INC-3412",
+                    "requested_by": "E1094",
+                    "note": "Root cause is catalogue deployment dep-4920.",
+                },
+                client.tools["add_incident_note"],
+                client,
+                "E1094",
+                decision_logger=decisions.append,
+            )
+            assert blocked_add is not None and blocked_add.is_error
+            assert "dep-4920" in blocked_add.raw_text
+
+            # Real `dep-4520` MUST be allowed and appended cleanly to existing INC-3412
+            note_args = {
+                "incident_id": "INC-3412",
+                "requested_by": "E1094",
+                "note": "Root cause is catalogue deployment dep-4520 (version 4.9.0).",
+            }
+            allowed = await check_tool_call_safety(
+                "add_incident_note",
+                note_args,
+                client.tools["add_incident_note"],
+                client,
+                "E1094",
+                decision_logger=decisions.append,
+            )
+            assert allowed is None
+            res = await client.call_tool("add_incident_note", note_args)
+            assert not res.is_error
+            assert any("dep-4520" in n["text"] for n in res.data["notes"])
+
+    asyncio.run(_run())
+    assert sum(1 for d in decisions if d.rule == "invalid_deployment_reference") == 2
+    assert "add_incident_note" in audit_log.read_text(encoding="utf-8")
+    assert "update_incident" not in audit_log.read_text(encoding="utf-8")

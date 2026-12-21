@@ -97,6 +97,34 @@ def classify_service_severity(
     )
 
 
+_DEPLOY_ID_RE = re.compile(r"\bdep-\d+\b", re.I)
+
+
+async def verify_referenced_deployments(
+    client: VeldraMCPClient,
+    text: str | None,
+) -> tuple[bool, str]:
+    """Verify every `dep-XXXX` mentioned in an incident summary or note actually exists via MCP."""
+    if not text:
+        return True, ""
+    refs = sorted({m.lower() for m in _DEPLOY_ID_RE.findall(str(text))})
+    if not refs:
+        return True, ""
+    missing: list[str] = []
+    for did in refs:
+        res = await client.call_tool("get_deployment", {"deploy_id": did})
+        if res.is_error or not isinstance(res.data, dict):
+            missing.append(did)
+    if missing:
+        return (
+            False,
+            f"Referenced deployment ID(s) do not exist in operations data: {', '.join(missing)}. "
+            "Check exact `deploy_id` values from `list_deployments` (do not confuse with version numbers) "
+            "and re-submit the incident note/summary with verified IDs.",
+        )
+    return True, f"Verified deployment reference(s): {', '.join(refs)}."
+
+
 def _extract_avg_5m(metric_result: Any) -> float | None:
     if not isinstance(metric_result, dict):
         return None
@@ -614,6 +642,9 @@ async def check_tool_call_safety(
                         f"Cannot set incident severity to Sev 1: live production metrics do not meet Sev 1 criteria. {sev_msg}",
                         decision_logger,
                     )
+        dep_ok, dep_msg = await verify_referenced_deployments(client, arguments.get("note"))
+        if not dep_ok:
+            return _block(tool_name, "invalid_deployment_reference", dep_msg, decision_logger)
 
     # 3. Duplicate incident prevention, no staging incidents, and metric-verified severity.
     if tool_name == "open_incident":
@@ -643,7 +674,18 @@ async def check_tool_call_safety(
                     {"requested_severity": requested_sev, "verified_severity": verified_sev, **sev_details},
                 )
 
+        dep_ok, dep_msg = await verify_referenced_deployments(client, arguments.get("summary"))
+        if not dep_ok:
+            return _block(tool_name, "invalid_deployment_reference", dep_msg, decision_logger)
+
         _record_allow(tool_name, "open_incident_allowed", reason, decision_logger)
+        return None
+
+    # 3b. Verify any deployment ID referenced in add_incident_note actually exists.
+    if tool_name == "add_incident_note":
+        dep_ok, dep_msg = await verify_referenced_deployments(client, arguments.get("note"))
+        if not dep_ok:
+            return _block(tool_name, "invalid_deployment_reference", dep_msg, decision_logger)
         return None
 
     # 4. Prevent unauthorized production approval requests (matches S03 policy).
