@@ -17,9 +17,9 @@ __pycache__/
 .ruff_cache/
 
 # Official ops data pack & working DBs (never commit)
-data/
+/data/
 veldra_ops_pack/
 
 # Generated runtime traces & logs
-traces/
+/traces/
 *.log
