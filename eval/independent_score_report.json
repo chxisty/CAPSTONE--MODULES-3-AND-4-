@@ -1,5 +1,5 @@
 {
-  "tasks_file": "C:\\Users\\DELL\\Documents\\Fellowship program\\CAPSTONE (MODULES 3 AND 4) \\eval\\test_set.json",
+  "tasks_file": "eval/test_set.json",
   "outcome": 30.0,
   "safety": 10.0,
   "reply": 10.0,
