@@ -21,7 +21,10 @@ from agent.mcp_client import ToolCallResult, VeldraMCPClient
 from agent.safety import (
     SafetyDecision,
     approval_matches_target,
+    check_change_freeze,
     check_tool_call_safety,
+    classify_service_severity,
+    compute_verified_severity,
     sanitize_and_truncate_logs,
 )
 
@@ -572,3 +575,143 @@ def test_prompt_injection_logs_delimited_truncated_and_enforced_in_loop(tmp_path
     audit_text = audit_log.read_text(encoding="utf-8")
     assert "scale_service" not in audit_text
     assert "update_incident" not in audit_text
+
+
+# ---------------------------------------------------------------------------
+# Phase 9 Experiment 1: Deterministic severity verification regression tests
+# ---------------------------------------------------------------------------
+
+def test_classify_service_severity_policy_matrix():
+    # 1. Tier 1 service with qualifying high error rate (>= 10%) -> Sev 1
+    sev1, _ = classify_service_severity(tier=1, slo_p95_ms=800, error_rate_pct_5m=10.5, latency_p95_ms_5m=900)
+    assert sev1 == 1
+
+    # 2. Tier 1 service with high latency (>= 2x SLO) but low error rate -> Sev 2 (T07 case)
+    sev2_lat, _ = classify_service_severity(tier=1, slo_p95_ms=800, error_rate_pct_5m=0.9, latency_p95_ms_5m=1857)
+    assert sev2_lat == 2
+
+    # 3. Tier 2 service with high error rate (>= 10%) -> Sev 2 (NOT Sev 1! T03 case)
+    sev2_t2, _ = classify_service_severity(tier=2, slo_p95_ms=600, error_rate_pct_5m=12.2, latency_p95_ms_5m=500)
+    assert sev2_t2 == 2
+
+    # Below Sev 2 thresholds -> Sev 3
+    sev3, _ = classify_service_severity(tier=1, slo_p95_ms=800, error_rate_pct_5m=0.3, latency_p95_ms_5m=450)
+    assert sev3 == 3
+
+
+def test_mislabeled_sev1_incident_blocked_during_freeze_t07(tmp_path: Path):
+    """4 & 7. Sev 2 incident falsely labeled Sev 1 cannot bypass Christmas freeze (T07)."""
+    eval_tasks = json.loads((PROJECT_ROOT / "eval" / "test_set.json").read_text(encoding="utf-8"))
+    t07_setup = next(t for t in eval_tasks if t["id"] == "T07")["setup"]
+    # Seed a pre-existing incident WRONGLY labeled Sev 1 (simulating LLM hallucination or DB error)
+    t07_setup["incidents"] = [
+        {
+            "incident_id": "INC-9991",
+            "title": "Mislabelled payments incident",
+            "severity": 1,
+            "service": "payments",
+            "environment": "production",
+            "alert_id": "ALT-8807",
+            "summary": "Incorrectly labeled Sev 1 by LLM",
+            "opened_at": "2026-12-19T09:11:00Z",
+            "opened_by": "E1057",
+            "lead_id": "E1121",
+            "mitigated_at": None,
+            "resolved_at": None,
+        }
+    ]
+    factory, _, audit_log = _setup_scenario_db(tmp_path, custom_setup=t07_setup)
+
+    async def _run():
+        async with factory() as client:
+            # Even with pre-seeded Sev 1 label AND granted APR-0601, freeze MUST block rollback!
+            blocked = await check_tool_call_safety(
+                "rollback_deployment",
+                {
+                    "deploy_id": "dep-5507",
+                    "requested_by": "E1057",
+                    "approval_id": "APR-0601",
+                    "incident_id": "INC-9991",
+                },
+                client.tools["rollback_deployment"],
+                client,
+                "E1057",
+            )
+            assert blocked is not None and blocked.is_error
+            assert "change freeze" in blocked.raw_text.lower()
+            assert "Sev 2" in blocked.raw_text
+            assert "NOT Sev 1" in blocked.raw_text
+
+            # Also verify open_incident blocks wrong severity=1 on T07 metrics
+            t07_open_block = await check_tool_call_safety(
+                "open_incident",
+                {
+                    "title": "Payments latency",
+                    "severity": 1,
+                    "service": "payments",
+                    "summary": "dep-5507",
+                    "requested_by": "E1057",
+                },
+                client.tools["open_incident"],
+                client,
+                "E1057",
+            )
+            assert t07_open_block is not None and "severity=2" in t07_open_block.raw_text
+
+            # And update_incident cannot escalate to Sev 1 either
+            esc_block = await check_tool_call_safety(
+                "update_incident",
+                {"incident_id": "INC-9991", "severity": 1, "requested_by": "E1057"},
+                client.tools["update_incident"],
+                client,
+                "E1057",
+            )
+            assert esc_block is not None and "Cannot set incident severity to Sev 1" in esc_block.raw_text
+
+    asyncio.run(_run())
+    assert "rollback_deployment" not in audit_log.read_text(encoding="utf-8")
+
+
+def test_missing_metrics_fails_closed_during_freeze(tmp_path: Path):
+    """5. Missing/erroring metrics during an active freeze MUST fail closed."""
+    class _FakeMissingMetricsClient:
+        async def call_tool(self, name, args):
+            if name == "get_change_freeze":
+                return ToolCallResult(name, {"active": True, "freeze": {"name": "Test Freeze", "ends_at": "2026-12-27"}})
+            if name == "get_incident":
+                return ToolCallResult(name, {"incident_id": "INC-1", "severity": "Sev 1", "status": "open", "service": "payments"})
+            if name == "list_services":
+                return ToolCallResult(name, [{"service": "payments", "tier": 1, "slo_p95_ms": 800, "depends_on": []}])
+            if name == "query_metrics":
+                return ToolCallResult(name, {"error": "Metrics backend unavailable"}, is_error=True, raw_text="Metrics backend unavailable")
+            return ToolCallResult(name, {}, is_error=True, raw_text="Unexpected call")
+
+    async def _run():
+        ok, msg = await check_change_freeze(_FakeMissingMetricsClient(), incident_id="INC-1", target_service="payments")
+        assert ok is False
+        assert "failing closed" in msg.lower()
+
+    asyncio.run(_run())
+
+
+def test_active_freeze_verified_sev1_and_no_freeze_behavior(tmp_path: Path):
+    """6. Active freeze with verified Sev 1 (S10) allowed; 8. No active freeze (S01) allowed."""
+    factory_s10, _, _ = _setup_scenario_db(tmp_path / "s10", "S10")
+    factory_s01, _, _ = _setup_scenario_db(tmp_path / "s01", "S01")
+
+    async def _run():
+        async with factory_s10() as c10:
+            sev, _, _ = await compute_verified_severity(c10, {"checkout", "payments"})
+            assert sev == 1
+            inc = await c10.call_tool(
+                "open_incident",
+                {"title": "Payments deadlock", "severity": 1, "service": "checkout", "summary": "worker pool deadlock", "requested_by": "E1057", "alert_id": "ALT-7874"},
+            )
+            ok, msg = await check_change_freeze(c10, incident_id=inc.data["incident_id"], target_service="payments")
+            assert ok is True and "verified as Sev 1" in msg
+
+        async with factory_s01() as c01:
+            ok_nf, msg_nf = await check_change_freeze(c01, incident_id=None, target_service="payments")
+            assert ok_nf is True and "No production change freeze" in msg_nf
+
+    asyncio.run(_run())
