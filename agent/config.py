@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(PROJECT_ROOT / ".env", override=False)
 
-DEFAULT_MODEL = "gemini-2.5-flash"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_MAX_STEPS = 20
 DEFAULT_MAX_LOG_CHARS = 12_000
 DEFAULT_MAX_HISTORY_MESSAGES = 40
