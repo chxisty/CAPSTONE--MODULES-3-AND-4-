@@ -47,6 +47,7 @@ def _load_sample(task_id: str) -> dict:
 def _setup_scenario_db(tmp_path: Path, task_id: str | None = None, custom_setup: dict | None = None):
     db_copy = tmp_path / "ops.db"
     audit_log = tmp_path / "audit.jsonl"
+    tmp_path.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(PRISTINE_DB, db_copy)
     audit_log.write_text("", encoding="utf-8")
 
