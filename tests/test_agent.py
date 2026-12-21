@@ -219,8 +219,10 @@ def test_function_call_arg_and_gemini_response_parsing():
 def test_secret_scrubbing_and_missing_api_key(monkeypatch):
     assert _scrub_secret("bad key sk-secret-123 failed", "sk-secret-123") == "bad key [REDACTED] failed"
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    # Prevent load_dotenv() from reloading the developer's real local .env key during unit tests.
+    monkeypatch.setattr("agent.config.load_dotenv", lambda *args, **kwargs: False)
     with pytest.raises((LLMError, RuntimeError)):
-        GeminiLLM(api_key="", model="gemini-2.5-flash")
+        GeminiLLM(api_key="", model="gemini-3.5-flash-lite")
 
     # respond() handles missing API key gracefully without crashing
     reset_session()

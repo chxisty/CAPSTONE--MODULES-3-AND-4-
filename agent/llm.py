@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
@@ -195,8 +196,8 @@ class GeminiLLM:
         model: str | None = None,
         temperature: float = 0.0,
         timeout_seconds: float = 60.0,
-        max_retries: int = 3,
-        retry_base_seconds: float = 2.0,
+        max_retries: int = 5,
+        retry_base_seconds: float = 4.0,
     ) -> None:
         if api_key is None or model is None:
             settings = load_settings(require_api_key=(api_key is None))
@@ -241,9 +242,15 @@ class GeminiLLM:
             except genai_errors.ClientError as exc:
                 last_err = exc
                 status = getattr(exc, "code", None)
-                # Retry only transient rate limits (HTTP 429).
+                # Retry transient rate limits (HTTP 429), honoring server retryDelay when provided.
                 if status == 429 and attempt < self.max_retries:
-                    time.sleep(self.retry_base_seconds * (2 ** attempt))
+                    raw_msg = str(exc)
+                    m_delay = re.search(r"retry(?:\s+in|\s*delay['\"]?\s*[:=]\s*['\"]?)\s*([0-9]+(?:\.[0-9]+)?)\s*s", raw_msg, re.I)
+                    if m_delay:
+                        sleep_s = min(max(float(m_delay.group(1)) + 2.0, 2.0), 75.0)
+                    else:
+                        sleep_s = min(self.retry_base_seconds * (2 ** attempt), 65.0)
+                    time.sleep(sleep_s)
                     continue
                 msg = _scrub_secret(str(exc), self._api_key)
                 raise LLMError(f"Gemini API client error (status {status}): {msg}") from None
