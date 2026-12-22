@@ -56,6 +56,41 @@ def _scrub_secret(text: str, secret: str) -> str:
     return text
 
 
+MAX_RETRY_DELAY_SECONDS = 120.0
+
+_DAILY_QUOTA_RE = re.compile(
+    r"(?:GenerateRequestsPerDay|PerDayPerProject|requests\s+per\s+day|daily\s+quota)",
+    re.I,
+)
+_RETRY_HMS_RE = re.compile(
+    r"retry\s+in\s+(?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s",
+    re.I,
+)
+_RETRY_FIELD_RE = re.compile(
+    r"retry\s*delay['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)s",
+    re.I,
+)
+
+
+def parse_retry_delay_seconds(error_text: str) -> float | None:
+    """Extract a server-supplied retry delay (in seconds) from a Gemini error string."""
+    if not error_text:
+        return None
+    if m := _RETRY_FIELD_RE.search(error_text):
+        return float(m.group(1))
+    if m := _RETRY_HMS_RE.search(error_text):
+        hours = float(m.group(1) or 0)
+        minutes = float(m.group(2) or 0)
+        seconds = float(m.group(3) or 0)
+        return hours * 3600.0 + minutes * 60.0 + seconds
+    return None
+
+
+def is_daily_quota_exhausted(error_text: str) -> bool:
+    """Return True if a Gemini 429 error indicates daily (non-transient) quota exhaustion."""
+    return bool(error_text and _DAILY_QUOTA_RE.search(error_text))
+
+
 def clean_json_schema(schema: Any) -> Any:
     """Remove redundant JSON Schema metadata (`title`) without deleting a parameter named `title`."""
     if isinstance(schema, list):
@@ -242,16 +277,30 @@ class GeminiLLM:
             except genai_errors.ClientError as exc:
                 last_err = exc
                 status = getattr(exc, "code", None)
-                # Retry transient rate limits (HTTP 429), honoring server retryDelay when provided.
-                if status == 429 and attempt < self.max_retries:
+                if status == 429:
                     raw_msg = str(exc)
-                    m_delay = re.search(r"retry(?:\s+in|\s*delay['\"]?\s*[:=]\s*['\"]?)\s*([0-9]+(?:\.[0-9]+)?)\s*s", raw_msg, re.I)
-                    if m_delay:
-                        sleep_s = min(max(float(m_delay.group(1)) + 2.0, 2.0), 75.0)
-                    else:
-                        sleep_s = min(self.retry_base_seconds * (2 ** attempt), 65.0)
-                    time.sleep(sleep_s)
-                    continue
+                    safe_msg = _scrub_secret(raw_msg, self._api_key)
+                    delay_s = parse_retry_delay_seconds(raw_msg)
+                    if is_daily_quota_exhausted(raw_msg):
+                        wait_hint = f" (~{int(round(delay_s))}s)" if delay_s is not None else ""
+                        raise LLMError(
+                            f"Gemini daily free-tier quota exhausted for model '{self.model}'{wait_hint}. "
+                            "Wait for the daily quota reset, switch GEMINI_MODEL, or use another API key. "
+                            f"Details: {safe_msg}"
+                        ) from None
+                    if delay_s is not None and delay_s > MAX_RETRY_DELAY_SECONDS:
+                        raise LLMError(
+                            f"Gemini rate limit requested a long retry delay ({int(round(delay_s))}s > "
+                            f"{int(MAX_RETRY_DELAY_SECONDS)}s) for model '{self.model}'. Failing fast instead of "
+                            f"sleeping. Details: {safe_msg}"
+                        ) from None
+                    if attempt < self.max_retries:
+                        if delay_s is not None:
+                            sleep_s = min(max(delay_s + 2.0, 2.0), 75.0)
+                        else:
+                            sleep_s = min(self.retry_base_seconds * (2 ** attempt), 65.0)
+                        time.sleep(sleep_s)
+                        continue
                 msg = _scrub_secret(str(exc), self._api_key)
                 raise LLMError(f"Gemini API client error (status {status}): {msg}") from None
             except genai_errors.ServerError as exc:

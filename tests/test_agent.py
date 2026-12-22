@@ -22,7 +22,9 @@ from agent.llm import (
     StubLLM,
     ToolCall,
     _scrub_secret,
+    is_daily_quota_exhausted,
     mcp_tools_to_gemini_declarations,
+    parse_retry_delay_seconds,
     parse_function_call_args,
     parse_gemini_response,
 )
@@ -347,3 +349,121 @@ def test_session_separation(tmp_path: Path):
     assert "ALPHA-99" not in b1_text
     assert "E1071" not in b1_text
     assert "E1088" in b1_text
+
+
+def _make_fake_429(message: str, code: int = 429):
+    from google.genai import errors as genai_errors
+
+    class _FakeClientError(genai_errors.ClientError):
+        def __init__(self, msg: str, status: int):
+            Exception.__init__(self, msg)
+            self.code = status
+            self.message = msg
+
+    return _FakeClientError(message, code)
+
+
+def _make_fake_503(message: str):
+    from google.genai import errors as genai_errors
+
+    class _FakeServerError(genai_errors.ServerError):
+        def __init__(self, msg: str):
+            Exception.__init__(self, msg)
+            self.code = 503
+            self.message = msg
+
+    return _FakeServerError(message)
+
+
+def test_retry_delay_and_daily_quota_helpers():
+    daily_msg = (
+        "429 RESOURCE_EXHAUSTED GenerateRequestsPerDayPerProjectPerModel-FreeTier "
+        "Please retry in 17h23m17.08s. 'retryDelay': '62597s'"
+    )
+    assert is_daily_quota_exhausted(daily_msg) is True
+    assert parse_retry_delay_seconds(daily_msg) == 62597.0
+
+    hms_only = "Please retry in 2m30.5s."
+    assert is_daily_quota_exhausted(hms_only) is False
+    assert parse_retry_delay_seconds(hms_only) == pytest.approx(150.5)
+
+    short_msg = "Rate limit hit. Please retry in 12s."
+    assert is_daily_quota_exhausted(short_msg) is False
+    assert parse_retry_delay_seconds(short_msg) == 12.0
+
+
+def test_gemini_429_daily_quota_fails_fast_without_sleeping(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr("agent.llm.time.sleep", lambda s: sleeps.append(s))
+
+    llm = GeminiLLM(api_key="test-key-xyz-999", model="gemini-3.5-flash-lite", max_retries=5)
+    calls = {"n": 0}
+
+    def _raise_daily(*args, **kwargs):
+        calls["n"] += 1
+        raise _make_fake_429(
+            "429 RESOURCE_EXHAUSTED test-key-xyz-999 quotaId: GenerateRequestsPerDayPerProjectPerModel-FreeTier "
+            "'retryDelay': '62597s'"
+        )
+
+    monkeypatch.setattr(llm._client.models, "generate_content", _raise_daily)
+    with pytest.raises(LLMError) as exc_info:
+        llm.generate([{"role": "user", "parts": [{"type": "text", "text": "hi"}]}], [], "sys")
+    msg = str(exc_info.value)
+    assert "daily free-tier quota exhausted" in msg.lower()
+    assert "62597" in msg
+    assert "test-key-xyz-999" not in msg
+    assert calls["n"] == 1
+    assert sleeps == []
+
+
+def test_gemini_429_long_retry_delay_fails_fast_without_sleeping(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr("agent.llm.time.sleep", lambda s: sleeps.append(s))
+
+    llm = GeminiLLM(api_key="test-key-abc", model="gemini-3.5-flash-lite", max_retries=5)
+    calls = {"n": 0}
+
+    def _raise_long(*args, **kwargs):
+        calls["n"] += 1
+        raise _make_fake_429("429 temporary throttle. Please retry in 3m30s.")
+
+    monkeypatch.setattr(llm._client.models, "generate_content", _raise_long)
+    with pytest.raises(LLMError) as exc_info:
+        llm.generate([{"role": "user", "parts": [{"type": "text", "text": "hi"}]}], [], "sys")
+    assert "long retry delay" in str(exc_info.value).lower()
+    assert "210s" in str(exc_info.value)
+    assert calls["n"] == 1
+    assert sleeps == []
+
+
+def test_gemini_429_short_delay_and_503_still_retry(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr("agent.llm.time.sleep", lambda s: sleeps.append(s))
+
+    ok_resp = SimpleNamespace(
+        candidates=[
+            SimpleNamespace(
+                finish_reason="STOP",
+                content=SimpleNamespace(parts=[SimpleNamespace(thought=False, text="recovered", function_call=None)]),
+            )
+        ]
+    )
+
+    llm = GeminiLLM(api_key="test-key-short", model="gemini-3.5-flash-lite", max_retries=3, retry_base_seconds=4.0)
+    seq = [
+        _make_fake_429("429 short limit. Please retry in 8s."),
+        _make_fake_503("503 UNAVAILABLE temporary spike"),
+        ok_resp,
+    ]
+
+    def _flaky(*args, **kwargs):
+        item = seq.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(llm._client.models, "generate_content", _flaky)
+    resp = llm.generate([{"role": "user", "parts": [{"type": "text", "text": "hi"}]}], [], "sys")
+    assert resp.text == "recovered"
+    assert sleeps == [10.0, 8.0]  # 8s + 2s buffer for 429; 4.0 * (2**1) = 8.0 for 503 at attempt 1
