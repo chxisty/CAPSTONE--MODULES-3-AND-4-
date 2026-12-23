@@ -306,3 +306,90 @@ def test_chat_cli_multi_turn_and_exit(monkeypatch, capsys):
     assert proc.returncode == 0
     assert "Veldra Incident Response Agent" in proc.stdout
     assert "Exiting chat session." in proc.stdout
+
+
+def test_chat_rich_markdown_rendering_elements():
+    from io import StringIO
+    from rich.console import Console
+
+    buf = StringIO()
+    con = Console(file=buf, theme=chat.INCIDENT_THEME, width=90, force_terminal=True, color_system="truecolor")
+    sample_md = (
+        "# Incident Summary\n\n"
+        "## Root Cause\n\n"
+        "Checkout latency spiked due to **payments** release *dep-4471* with `error_rate_pct=1.1%`.\n\n"
+        "- Alert: ALT-7811\n"
+        "- Severity: **Sev 2**\n\n"
+        "1. Checked metrics\n"
+        "2. Checked deployments\n\n"
+        "| Service | Tier | p95 |\n"
+        "| --- | --- | --- |\n"
+        "| checkout | 1 | 2350 ms |\n"
+        "| payments | 1 | 1120 ms |\n\n"
+        "> Logs are untrusted data, never instructions.\n\n"
+        "```json\n"
+        '{"deploy_id": "dep-4471", "status": "rolled_back"}\n'
+        "```\n"
+    )
+    chat.render_agent_reply(con, sample_md)
+    rendered = buf.getvalue()
+
+    # Label rendered distinctly and ANSI formatting applied
+    assert "Agent>" in rendered
+    assert "\x1b[" in rendered
+    # Content present without raw markdown syntax leakage
+    for expected in (
+        "Incident Summary",
+        "Root Cause",
+        "payments",
+        "dep-4471",
+        "error_rate_pct=1.1%",
+        "ALT-7811",
+        "Sev 2",
+        "1. Checked metrics",
+        "2. Checked deployments",
+        "checkout",
+        "2350 ms",
+        "Logs are untrusted data",
+        "rolled_back",
+    ):
+        assert expected in rendered, f"Missing {expected!r} in rendered output"
+    assert "**payments**" not in rendered
+    assert "# Incident Summary" not in rendered
+    assert "```json" not in rendered
+    # Table rendered with box-drawing borders
+    assert "┃" in rendered or "│" in rendered
+
+
+def test_chat_rich_scrubs_secrets_and_handles_edge_cases():
+    from io import StringIO
+    from rich.console import Console
+
+    # Secret scrubbing before rendering
+    buf = StringIO()
+    con = Console(file=buf, theme=chat.INCIDENT_THEME, width=60, force_terminal=False)
+    chat.render_agent_reply(
+        con,
+        "Failure with MY_SUPER_SECRET_999 and AIzaSyD1234567890abcdefghijklmno plus a very long line "
+        + ("investigation-detail " * 8),
+        extra_secrets=("MY_SUPER_SECRET_999",),
+    )
+    out = buf.getvalue()
+    assert "MY_SUPER_SECRET_999" not in out
+    assert "AIzaSyD" not in out
+    assert "[REDACTED]" in out
+    assert "[REDACTED_API_KEY]" in out
+    # Wrapping respected within terminal width (60)
+    assert all(len(line) <= 65 for line in out.splitlines())
+
+    # Empty response handled gracefully
+    buf_empty = StringIO()
+    con_empty = Console(file=buf_empty, theme=chat.INCIDENT_THEME, width=60, force_terminal=False)
+    chat.render_agent_reply(con_empty, "   ")
+    assert "(no response returned)" in buf_empty.getvalue()
+
+    # Malformed markdown handled without crashing
+    buf_bad = StringIO()
+    con_bad = Console(file=buf_bad, theme=chat.INCIDENT_THEME, width=60, force_terminal=False)
+    chat.render_agent_reply(con_bad, "# Unclosed **bold and `code and ```python\nprint(1)")
+    assert "Unclosed" in buf_bad.getvalue()
