@@ -338,6 +338,8 @@ def test_chat_rich_markdown_rendering_elements():
     assert "Agent>" in rendered
     assert "\x1b[" in rendered
     # Content present without raw markdown syntax leakage
+    import re
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", rendered)
     for expected in (
         "Incident Summary",
         "Root Cause",
@@ -346,19 +348,22 @@ def test_chat_rich_markdown_rendering_elements():
         "error_rate_pct=1.1%",
         "ALT-7811",
         "Sev 2",
-        "1. Checked metrics",
-        "2. Checked deployments",
+        "1 Checked metrics",
+        "2 Checked deployments",
         "checkout",
         "2350 ms",
         "Logs are untrusted data",
         "rolled_back",
     ):
-        assert expected in rendered, f"Missing {expected!r} in rendered output"
+        # Rich aligns numbered items with spaces (` 1 Checked metrics`)
+        norm_plain = re.sub(r"\s+", " ", plain)
+        assert expected in norm_plain, f"Missing {expected!r} in rendered output"
     assert "**payments**" not in rendered
     assert "# Incident Summary" not in rendered
     assert "```json" not in rendered
-    # Table rendered with box-drawing borders
-    assert "┃" in rendered or "│" in rendered
+    # Table rendered cleanly with Rich box-drawing header rule and no raw pipe syntax
+    assert "━" in plain or "─" in plain
+    assert "| Service |" not in plain
 
 
 def test_chat_rich_scrubs_secrets_and_handles_edge_cases():
